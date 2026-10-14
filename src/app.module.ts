@@ -30,6 +30,16 @@ import { RedisModule } from './core/redis.module';
           '$1',
         ),
         database: config.get<string>('DB_NAME'),
+        ...(config.get<string>('NODE_ENV') === 'production'
+          ? {
+              dialectOptions: {
+                ssl: {
+                  require: true,
+                  rejectUnauthorized: false,
+                },
+              },
+            }
+          : {}),
         models: [AuditLog],
         autoLoadModels: true,
         synchronize: false,

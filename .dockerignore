@@ -1,0 +1,10 @@
+.env
+.env.*
+.npmrc
+.git
+.gitignore
+.github
+node_modules
+dist
+coverage
+*.log

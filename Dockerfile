@@ -1,12 +1,11 @@
+# syntax=docker/dockerfile:1.7
+
 # --------------------------------------------
 # DEVELOPMENT STAGE
 # --------------------------------------------
 FROM node:20-alpine AS development
 
 WORKDIR /home/app
-
-# Build args (token is passed during docker build)
-ARG GITHUB_ACCESS_TOKEN=
 
 # Install git because GitHub Packages requires git for some installs
 RUN apk add --no-cache git
@@ -15,17 +14,18 @@ RUN apk add --no-cache git
 RUN mkdir -p /home/app/node_modules && chown -R node:node /home/app
 
 # Copy package files first (layer caching)
-COPY package*.json ./
+COPY package.json yarn.lock ./
 
 # Switch to non-root user
 USER node
 
-# Add GitHub token to .npmrc INSIDE the container
-RUN echo //npm.pkg.github.com/:_authToken=$GITHUB_ACCESS_TOKEN >> ~/.npmrc
-RUN echo "@justkel:registry=https://npm.pkg.github.com" >> ~/.npmrc
-
 # Install dependencies
-RUN yarn install --ignore-engines --network-timeout 100000
+RUN --mount=type=secret,id=github_access_token,uid=1000,gid=1000,mode=0400 \
+    set -eu; \
+    printf '//npm.pkg.github.com/:_authToken=%s\n@justkel:registry=https://npm.pkg.github.com\n' \
+      "$(cat /run/secrets/github_access_token)" > ~/.npmrc; \
+    yarn install --frozen-lockfile --ignore-engines --network-timeout 100000; \
+    rm -f ~/.npmrc
 
 # Copy full project
 COPY --chown=node:node . .
@@ -47,7 +47,6 @@ FROM node:20-alpine AS production
 WORKDIR /home/app
 
 ARG NODE_ENV=production
-ARG GITHUB_ACCESS_TOKEN=
 
 ENV NODE_ENV=${NODE_ENV}
 
@@ -56,16 +55,17 @@ RUN apk add --no-cache git
 
 RUN mkdir -p /home/app/node_modules && chown -R node:node /home/app
 
-COPY package*.json ./
+COPY package.json yarn.lock ./
 
 USER node
 
-# Add GitHub token + registry inside production image
-RUN echo //npm.pkg.github.com/:_authToken=$GITHUB_ACCESS_TOKEN >> ~/.npmrc
-RUN echo "@justkel:registry=https://npm.pkg.github.com" >> ~/.npmrc
-
 # Install only production dependencies
-RUN yarn install --ignore-engines --production --network-timeout 100000
+RUN --mount=type=secret,id=github_access_token,uid=1000,gid=1000,mode=0400 \
+    set -eu; \
+    printf '//npm.pkg.github.com/:_authToken=%s\n@justkel:registry=https://npm.pkg.github.com\n' \
+      "$(cat /run/secrets/github_access_token)" > ~/.npmrc; \
+    yarn install --frozen-lockfile --ignore-engines --production --network-timeout 100000; \
+    rm -f ~/.npmrc
 
 # Copy source + dist build
 COPY --chown=node:node . .
