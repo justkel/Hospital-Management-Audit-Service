@@ -10,7 +10,7 @@ export class CreateAuditLogInput {
   @Field({ nullable: true })
   @IsUUID()
   @IsOptional()
-  actorId?: string;
+  actorId?: string | null;
 
   @Field({ nullable: true })
   @IsString()
