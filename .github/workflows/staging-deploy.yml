@@ -1,0 +1,232 @@
+name: Build and deploy staging
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-deploy
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: yarn
+      - name: Install dependencies
+        env:
+          GH_PACKAGES_READ_TOKEN: ${{ secrets.GH_PACKAGES_READ_TOKEN }}
+        run: |
+          set -eu
+          printf '//npm.pkg.github.com/:_authToken=%s\n@justkel:registry=https://npm.pkg.github.com\n' \
+            "$GH_PACKAGES_READ_TOKEN" > "$HOME/.npmrc"
+          yarn install --frozen-lockfile --ignore-engines --non-interactive --network-timeout 100000
+          rm -f "$HOME/.npmrc"
+      - name: Run tests
+        run: yarn test --runInBand --passWithNoTests --moduleNameMapper='{"^src/(.*)$":"<rootDir>/$1"}'
+      - name: Build service
+        run: yarn build
+
+  publish:
+    if: github.event_name == 'push'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ghcr.io/justkel/wellflexia-audit
+          tags: |
+            type=sha,format=long,prefix=sha-
+            type=raw,value=staging
+      - name: Build and publish linux/amd64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          secret-envs: |
+            github_access_token=GH_PACKAGES_READ_TOKEN
+        env:
+          GH_PACKAGES_READ_TOKEN: ${{ secrets.GH_PACKAGES_READ_TOKEN }}
+
+  deploy:
+    if: github.event_name == 'push'
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure pinned SSH access
+        env:
+          STAGING_SSH_PRIVATE_KEY: ${{ secrets.STAGING_SSH_PRIVATE_KEY }}
+          STAGING_KNOWN_HOSTS: ${{ secrets.STAGING_KNOWN_HOSTS }}
+        run: |
+          set -eu
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$STAGING_SSH_PRIVATE_KEY" > "$HOME/.ssh/id_ed25519"
+          chmod 600 "$HOME/.ssh/id_ed25519"
+          printf '%s\n' "$STAGING_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+      - name: Deploy Audit and refresh Gateway
+        env:
+          STAGING_HOST: ${{ vars.STAGING_HOST }}
+          STAGING_USER: ${{ vars.STAGING_USER }}
+          GH_PACKAGES_READ_TOKEN: ${{ secrets.GH_PACKAGES_READ_TOKEN }}
+          IMAGE_TAG: sha-${{ github.sha }}
+        run: |
+          set -euo pipefail
+          : "${STAGING_HOST:?Set repository variable STAGING_HOST}"
+          : "${STAGING_USER:?Set repository variable STAGING_USER}"
+          DOCKER_CONFIG=$(ssh -i "$HOME/.ssh/id_ed25519" -o BatchMode=yes \
+            "$STAGING_USER@$STAGING_HOST" \
+            'sudo -n mktemp -d /tmp/wellflexia-ghcr.XXXXXX')
+          [[ "$DOCKER_CONFIG" =~ ^/tmp/wellflexia-ghcr\.[A-Za-z0-9]{6}$ ]]
+          echo "STAGING_DOCKER_CONFIG=$DOCKER_CONFIG" >> "$GITHUB_ENV"
+          printf '%s' "$GH_PACKAGES_READ_TOKEN" | ssh \
+            -i "$HOME/.ssh/id_ed25519" -o BatchMode=yes \
+            "$STAGING_USER@$STAGING_HOST" \
+            "sudo -n env DOCKER_CONFIG='$DOCKER_CONFIG' docker login ghcr.io --username justkel --password-stdin"
+          ssh -i "$HOME/.ssh/id_ed25519" -o BatchMode=yes \
+            "$STAGING_USER@$STAGING_HOST" \
+            "flock -w 300 /tmp/wellflexia-staging-deploy.lock bash -s -- '$IMAGE_TAG' 'audit-service' 'wellflexia-audit' 'true' '$DOCKER_CONFIG'" <<'REMOTE'
+          set -Eeuo pipefail
+          deploy_dir=/opt/wellflexia/staging
+          image_tag=$1
+          service=$2
+          image_name=$3
+          refresh_gateway=$4
+          docker_config=$5
+          backup_service=0
+          backup_gateway=0
+          [[ "$docker_config" =~ ^/tmp/wellflexia-ghcr\.[A-Za-z0-9]{6}$ ]] || {
+            echo "Invalid temporary Docker config path." >&2
+            exit 1
+          }
+
+          compose() {
+            local tag=$1
+            shift
+            sudo -n env DOCKER_CONFIG="$docker_config" IMAGE_TAG="$tag" docker compose \
+              --project-directory "$deploy_dir" \
+              --env-file "$deploy_dir/.env.staging" \
+              -f "$deploy_dir/compose.yml" "$@"
+          }
+
+          save_backup() {
+            local target_service=$1
+            local target_image=$2
+            local container image_id
+            container=$(compose staging ps -q "$target_service")
+            if [ -z "$container" ]; then
+              echo "Cannot deploy: no existing $target_service container to preserve for rollback." >&2
+              return 1
+            fi
+            image_id=$(sudo -n docker inspect --format '{{.Image}}' "$container")
+            sudo -n docker image tag "$image_id" "ghcr.io/justkel/$target_image:rollback"
+          }
+
+          wait_healthy() {
+            local tag=$1
+            local target_service=$2
+            local container status attempt
+            container=$(compose "$tag" ps -q "$target_service")
+            if [ -z "$container" ]; then
+              echo "No container found for $target_service after Compose update." >&2
+              return 1
+            fi
+            for attempt in $(seq 1 60); do
+              status=$(sudo -n docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$container")
+              if [ "$status" = healthy ]; then
+                echo "$target_service is healthy."
+                return 0
+              fi
+              if [ "$status" = unhealthy ] || [ "$status" = exited ] || [ "$status" = dead ]; then
+                sudo -n docker logs --tail 100 "$container" || true
+                echo "$target_service entered state $status." >&2
+                return 1
+              fi
+              sleep 5
+            done
+            sudo -n docker logs --tail 100 "$container" || true
+            echo "Timed out waiting for $target_service to become healthy." >&2
+            return 1
+          }
+
+          finish() {
+            local result=$?
+            trap - EXIT
+            if [ "$result" -ne 0 ]; then
+              echo "Deployment failed; attempting rollback." >&2
+              set +e
+              if [ "$backup_service" -eq 1 ]; then
+                compose rollback up -d --no-deps --force-recreate "$service"
+                wait_healthy rollback "$service"
+              fi
+              if [ "$backup_gateway" -eq 1 ]; then
+                compose rollback up -d --no-deps --force-recreate gateway-service
+                wait_healthy rollback gateway-service
+              fi
+            fi
+            if ! sudo -n env DOCKER_CONFIG="$docker_config" docker logout ghcr.io; then
+              echo "Could not remove the temporary GHCR login." >&2
+              [ "$result" -ne 0 ] || result=1
+            fi
+            if ! sudo -n rm -r -- "$docker_config"; then
+              echo "Could not remove temporary Docker config directory $docker_config." >&2
+              result=1
+            fi
+            exit "$result"
+          }
+          trap finish EXIT
+
+          save_backup "$service" "$image_name"
+          backup_service=1
+          if [ "$refresh_gateway" = true ]; then
+            save_backup gateway-service wellflexia-gateway
+            backup_gateway=1
+          fi
+          compose "$image_tag" pull "$service"
+          compose "$image_tag" up -d --no-deps --force-recreate "$service"
+          wait_healthy "$image_tag" "$service"
+
+          if [ "$refresh_gateway" = true ]; then
+            compose staging up -d --no-deps --force-recreate gateway-service
+            wait_healthy staging gateway-service
+          fi
+          REMOTE
+      - name: Clean temporary registry credentials
+        if: always()
+        env:
+          STAGING_HOST: ${{ vars.STAGING_HOST }}
+          STAGING_USER: ${{ vars.STAGING_USER }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${STAGING_DOCKER_CONFIG:-}" ]]; then
+            exit 0
+          fi
+          [[ "$STAGING_DOCKER_CONFIG" =~ ^/tmp/wellflexia-ghcr\.[A-Za-z0-9]{6}$ ]]
+          ssh -i "$HOME/.ssh/id_ed25519" -o BatchMode=yes \
+            "$STAGING_USER@$STAGING_HOST" \
+            "if sudo -n test -d '$STAGING_DOCKER_CONFIG'; then sudo -n env DOCKER_CONFIG='$STAGING_DOCKER_CONFIG' docker logout ghcr.io && sudo -n rm -r -- '$STAGING_DOCKER_CONFIG'; fi"
