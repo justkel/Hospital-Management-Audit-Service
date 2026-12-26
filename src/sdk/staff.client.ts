@@ -1,6 +1,7 @@
 import { Inject, Injectable, OnModuleInit } from '@nestjs/common';
 import { ClientGrpc } from '@nestjs/microservices';
-import { firstValueFrom } from 'rxjs';
+import { UserRole } from '@justkel/shared';
+import { firstValueFrom, Observable } from 'rxjs';
 
 interface GuestAccessStatusResponse {
   valid: boolean;
@@ -9,7 +10,12 @@ interface GuestAccessStatusResponse {
 }
 
 interface StaffService {
-  GetGuestAccessStatus(data: { staffId: string }): any;
+  GetGuestAccessStatus(
+    data: { staffId: string },
+  ): Observable<GuestAccessStatusResponse>;
+  GetEffectiveStaffRoles(data: { staffId: string }): Observable<{
+    roles: UserRole[];
+  }>;
 }
 
 @Injectable()
@@ -27,5 +33,12 @@ export class StaffClient implements OnModuleInit {
 
   async getGuestAccessStatus(staffId: string): Promise<GuestAccessStatusResponse> {
     return firstValueFrom(this.staffService.GetGuestAccessStatus({ staffId }));
+  }
+
+  async getEffectiveStaffRoles(staffId: string): Promise<UserRole[]> {
+    const response = await firstValueFrom(
+      this.staffService.GetEffectiveStaffRoles({ staffId }),
+    );
+    return response.roles;
   }
 }

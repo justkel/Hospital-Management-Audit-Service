@@ -58,8 +58,6 @@ export class GqlJwtAuthGuardWithPV implements CanActivate {
       roles: staff.roles,
     };
 
-    req.user = freshUser;
-
     if (freshUser.pv !== staff.passwordVersion) {
       throw new GraphQLError('Password changed. Please log in again.', {
         extensions: {
@@ -80,9 +78,22 @@ export class GqlJwtAuthGuardWithPV implements CanActivate {
 
     if (staff.roles.includes(UserRole.GUEST)) {
       await this.assertGuestAccessValid(user.sub);
+      freshUser.roles = await this.getEffectiveStaffRoles(user.sub);
     }
 
+    req.user = freshUser;
     return true;
+  }
+
+  private async getEffectiveStaffRoles(staffId: string): Promise<UserRole[]> {
+    try {
+      return await this.staffClient.getEffectiveStaffRoles(staffId);
+    } catch (error) {
+      console.error('Failed to verify guest permissions via gRPC:', error);
+      throw new GraphQLError('Unable to verify guest permissions', {
+        extensions: { code: 'GUEST_ROLE_UNVERIFIABLE' },
+      });
+    }
   }
 
   private async assertGuestAccessValid(staffId: string): Promise<void> {
