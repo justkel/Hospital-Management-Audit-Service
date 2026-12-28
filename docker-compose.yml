@@ -34,8 +34,7 @@ services:
       REDIS_PASSWORD:
 
     volumes:
-      - .:/home/app
-      - /home/app/node_modules
+      - ./src:/home/app/src
 
     command: yarn start:dev
 
