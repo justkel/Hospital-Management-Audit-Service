@@ -65,4 +65,27 @@ describe('GqlJwtAuthGuardWithPV', () => {
     expect(staffClient.getEffectiveStaffRoles).toHaveBeenCalledWith('guest-id');
     expect(req.user.roles).toEqual([UserRole.ADMIN]);
   });
+
+  it('returns a specific denial when guest access requires a DEMO organization', async () => {
+    staffClient.getGuestAccessStatus.mockResolvedValue({
+      valid: false,
+      reasonCode: 'GUEST_DEMO_ORG_REQUIRED',
+    });
+
+    const req = {
+      user: {
+        sub: 'guest-id',
+        org: 'standard-org',
+        pv: 2,
+        roles: [UserRole.GUEST],
+      },
+    };
+    const context = new ExecutionContextHost([null, {}, { req }, null]);
+
+    await expect(guard.canActivate(context)).rejects.toMatchObject({
+      message: 'Guest access is only available to DEMO organizations.',
+      extensions: { code: 'GUEST_DEMO_ORG_REQUIRED' },
+    });
+    expect(staffClient.getEffectiveStaffRoles).not.toHaveBeenCalled();
+  });
 });

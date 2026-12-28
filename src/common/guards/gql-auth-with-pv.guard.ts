@@ -141,6 +141,8 @@ export class GqlJwtAuthGuardWithPV implements CanActivate {
         return 'Guest account is blocked';
       case 'GUEST_ACCESS_DISABLED':
         return 'Guest access is disabled for this organization';
+      case 'GUEST_DEMO_ORG_REQUIRED':
+        return 'Guest access is only available to DEMO organizations.';
       default:
         return 'Guest access is not active, has expired, or has been revoked';
     }
